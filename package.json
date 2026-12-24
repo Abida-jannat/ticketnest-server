@@ -1,22 +1,24 @@
 {
   "name": "ticketnest-server",
   "version": "1.0.0",
-  "description": "TicketNest backend server",
+  "description": "TicketNest backend server (Express + MongoDB + Stripe + JWT)",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "set-role": "node scripts/set-role.js"
   },
-  "keywords": [],
-  "author": "",
   "license": "ISC",
   "type": "module",
   "dependencies": {
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "jose": "^6.1.0",
     "mongodb": "^7.6.0",
+    "stripe": "^18.5.0"
+  },
+  "devDependencies": {
     "nodemon": "^3.1.14"
   }
 }

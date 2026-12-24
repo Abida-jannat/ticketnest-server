@@ -1,1825 +1,708 @@
 import dns from "node:dns";
-
-dns.setServers(["8.8.8.8", "8.8.4.4"]);
-
 import express from "express";
 import dotenv from "dotenv";
 import cors from "cors";
-import {
-  MongoClient,
-  ServerApiVersion,
-  ObjectId,
-} from "mongodb";
+import Stripe from "stripe";
+import { MongoClient, ServerApiVersion, ObjectId } from "mongodb";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 dotenv.config();
 
+try {
+  dns.setServers(["8.8.8.8", "8.8.4.4"]);
+} catch {
+  /* ignore on platforms that block it */
+}
+
 const app = express();
 const port = process.env.PORT || 5000;
-
-
+const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/$/, "");
+const CURRENCY = (process.env.STRIPE_CURRENCY || "bdt").toLowerCase();
 
 app.use(
   cors({
-    origin:
-      [
-        "http://localhost:3000",
-        "https://ticketnest-client.vercel.app"
-      ],
+    origin: [CLIENT_URL, "http://localhost:3000"],
     credentials: true,
-  
+    allowedHeaders: ["Content-Type", "Authorization"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   })
 );
-
 app.use(express.json());
 
-
-const uri = process.env.MONGODB_URI;
-
-if (!uri) {
-  console.error("MONGODB_URI is missing from .env");
-  process.exit(1);
+// ---------------------------------------------------------------
+// Database
+// ---------------------------------------------------------------
+if (!process.env.MONGODB_URI) {
+  console.error("MONGODB_URI is missing from environment variables");
 }
 
-const client = new MongoClient(uri, {
-  serverApi: {
-    version: ServerApiVersion.v1,
-    strict: true,
-    deprecationErrors: true,
-  },
+const client = new MongoClient(process.env.MONGODB_URI || "mongodb://localhost:27017", {
+  serverApi: { version: ServerApiVersion.v1, strict: false, deprecationErrors: true },
 });
-
-
-
 const db = client.db("ticketnest_db");
+const authDb = client.db(process.env.AUTH_DB_NAME || "ticketnest_db");
 
-// Better Auth also uses ticketnest_db
-const authDb = client.db(process.env.AUTH_DB_NAME);
-
-// Collections
 const ticketsCollection = db.collection("tickets");
 const bookingsCollection = db.collection("bookings");
+const paymentsCollection = db.collection("payments");
 const usersCollection = authDb.collection("user");
 
+const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 
+let indexesReady;
+const ensureIndexes = () => {
+  if (!indexesReady) {
+    indexesReady = paymentsCollection
+      .createIndex({ sessionId: 1 }, { unique: true })
+      .catch((e) => console.error("Index error:", e.message));
+  }
+  return indexesReady;
+};
 
-async function run() {
+// ---------------------------------------------------------------
+// Helpers & middleware
+// ---------------------------------------------------------------
+const fail = (res, status, message) => res.status(status).json({ success: false, message });
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const isObjectId = (id) => ObjectId.isValid(id) && String(id).length === 24;
+
+const fraudEmails = async () =>
+  (await usersCollection.find({ isFraud: true }).project({ email: 1 }).toArray()).map((u) => u.email);
+
+// JWT (issued by BetterAuth jwt plugin on the Next.js client, verified through its JWKS)
+let jwks;
+const getJwks = () => {
+  if (!jwks) jwks = createRemoteJWKSet(new URL(`${CLIENT_URL}/api/auth/jwks`));
+  return jwks;
+};
+
+const verifyJWT = async (req, res, next) => {
   try {
-    await client.connect();
+    const header = req.headers.authorization || "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : null;
+    if (!token) return fail(res, 401, "Unauthorized: token missing.");
 
-    await db.command({
-      ping: 1,
+    const { payload } = await jwtVerify(token, getJwks());
+    if (!payload?.email) return fail(res, 401, "Unauthorized: invalid token.");
+
+    // Always trust the DB (not the token) for role/fraud flags
+    const user = await usersCollection.findOne({ email: payload.email });
+    if (!user) return fail(res, 401, "Unauthorized: user not found.");
+
+    req.user = user;
+    next();
+  } catch (error) {
+    console.error("JWT error:", error.code || error.message);
+    return fail(res, 401, "Unauthorized: invalid or expired token.");
+  }
+};
+
+const requireRole =
+  (...roles) =>
+  (req, res, next) => {
+    const role = req.user?.role || "user";
+    if (!roles.includes(role)) return fail(res, 403, "Forbidden: insufficient permissions.");
+    next();
+  };
+
+const verifyAdmin = requireRole("admin");
+const verifyVendor = requireRole("vendor");
+const verifyUser = requireRole("user");
+
+// ---------------------------------------------------------------
+// Root
+// ---------------------------------------------------------------
+app.get("/", (req, res) => res.send("TicketNest Server is running!"));
+
+// ---------------------------------------------------------------
+// Public ticket routes
+// ---------------------------------------------------------------
+const approvedFilter = async () => {
+  const frauds = await fraudEmails();
+  return { verificationStatus: "approved", vendorEmail: { $nin: frauds } };
+};
+
+// All Tickets page: search (from/to), filter (type), sort (price), pagination
+app.get("/api/tickets/approved", async (req, res) => {
+  try {
+    const { from, to, type, sort, page = 1, limit = 9 } = req.query;
+    const query = await approvedFilter();
+
+    if (from) query.from = { $regex: escapeRegex(from.trim()), $options: "i" };
+    if (to) query.to = { $regex: escapeRegex(to.trim()), $options: "i" };
+    if (type && type !== "all") query.transportType = { $regex: `^${escapeRegex(type.trim())}$`, $options: "i" };
+
+    const sortStage =
+      sort === "price_asc" ? { price: 1 } : sort === "price_desc" ? { price: -1 } : { createdAt: -1 };
+
+    const pageNum = Math.max(1, parseInt(page) || 1);
+    const limitNum = Math.min(24, Math.max(1, parseInt(limit) || 9));
+
+    const [tickets, total] = await Promise.all([
+      ticketsCollection
+        .find(query)
+        .sort(sortStage)
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum)
+        .toArray(),
+      ticketsCollection.countDocuments(query),
+    ]);
+
+    res.json({
+      success: true,
+      tickets,
+      total,
+      page: pageNum,
+      totalPages: Math.max(1, Math.ceil(total / limitNum)),
     });
+  } catch (error) {
+    console.error("Fetch approved tickets error:", error);
+    fail(res, 500, "Failed to fetch approved tickets.");
+  }
+});
 
-    console.log("MongoDB connected successfully");
-    console.log("Ticket database: ticketnest_db");
-    console.log(
-      "Auth database:",
-      process.env.AUTH_DB_NAME
-    );
+app.get("/api/tickets/advertised", async (req, res) => {
+  try {
+    const query = { ...(await approvedFilter()), isAdvertised: true };
+    const tickets = await ticketsCollection.find(query).sort({ updatedAt: -1 }).limit(6).toArray();
+    res.json({ success: true, tickets });
+  } catch (error) {
+    console.error("Fetch advertised tickets error:", error);
+    fail(res, 500, "Failed to fetch advertised tickets.");
+  }
+});
 
-    // ==========================================
-    // HOME
-    // ==========================================
+app.get("/api/tickets/latest", async (req, res) => {
+  try {
+    const query = await approvedFilter();
+    const tickets = await ticketsCollection.find(query).sort({ createdAt: -1 }).limit(8).toArray();
+    res.json({ success: true, tickets });
+  } catch (error) {
+    console.error("Fetch latest tickets error:", error);
+    fail(res, 500, "Failed to fetch latest tickets.");
+  }
+});
 
-    app.get("/", (req, res) => {
-      res.send("TicketNest Server is running!");
+// ---------------------------------------------------------------
+// Vendor ticket routes
+// ---------------------------------------------------------------
+app.get("/api/tickets/vendor", verifyJWT, verifyVendor, async (req, res) => {
+  try {
+    const tickets = await ticketsCollection
+      .find({ vendorEmail: req.user.email })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json({ success: true, tickets });
+  } catch (error) {
+    console.error("Fetch vendor tickets error:", error);
+    fail(res, 500, "Failed to fetch vendor tickets.");
+  }
+});
+
+const validateTicketBody = (body) => {
+  const { title, from, to, transportType, price, quantity, departureDateTime } = body;
+  if (!title || !from || !to || !transportType || price === undefined || quantity === undefined || !departureDateTime) {
+    return "Please provide all required fields.";
+  }
+  if (!(Number(price) > 0)) return "Price must be greater than 0.";
+  if (!(Number.isInteger(Number(quantity)) && Number(quantity) > 0)) return "Quantity must be a positive whole number.";
+  const d = new Date(departureDateTime);
+  if (Number.isNaN(d.getTime())) return "Invalid departure date.";
+  if (d.getTime() <= Date.now()) return "Departure date must be in the future.";
+  return null;
+};
+
+app.post("/api/tickets", verifyJWT, verifyVendor, async (req, res) => {
+  try {
+    if (req.user.isFraud === true) return fail(res, 403, "Fraud vendors cannot add new tickets.");
+    const err = validateTicketBody(req.body);
+    if (err) return fail(res, 400, err);
+
+    const { title, from, to, transportType, price, quantity, departureDateTime, perks, image } = req.body;
+    const newTicket = {
+      title: title.trim(),
+      from: from.trim(),
+      to: to.trim(),
+      transportType: transportType.trim(),
+      price: Number(price),
+      quantity: Number(quantity),
+      departureDateTime: new Date(departureDateTime),
+      perks: Array.isArray(perks) ? perks : [],
+      image: image || "",
+      vendorName: req.user.name,
+      vendorEmail: req.user.email,
+      verificationStatus: "pending",
+      isAdvertised: false,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const result = await ticketsCollection.insertOne(newTicket);
+    res.status(201).json({ success: true, message: "Ticket added successfully.", ticketId: result.insertedId });
+  } catch (error) {
+    console.error("Add ticket error:", error);
+    fail(res, 500, "Failed to add ticket.");
+  }
+});
+
+app.patch("/api/tickets/:id/status", verifyJWT, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { verificationStatus } = req.body;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid ticket ID.");
+    if (!["pending", "approved", "rejected"].includes(verificationStatus)) {
+      return fail(res, 400, "Invalid verification status.");
+    }
+    const ticket = await ticketsCollection.findOne({ _id: new ObjectId(id) });
+    if (!ticket) return fail(res, 404, "Ticket not found.");
+
+    const $set = { verificationStatus, updatedAt: new Date() };
+    if (verificationStatus !== "approved") $set.isAdvertised = false;
+    await ticketsCollection.updateOne({ _id: ticket._id }, { $set });
+    res.json({ success: true, message: "Ticket status updated successfully." });
+  } catch (error) {
+    console.error("Update ticket status error:", error);
+    fail(res, 500, "Failed to update ticket status.");
+  }
+});
+
+app.patch("/api/tickets/:id/advertise", verifyJWT, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { isAdvertised } = req.body;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid ticket ID.");
+    if (typeof isAdvertised !== "boolean") return fail(res, 400, "isAdvertised must be true or false.");
+
+    const ticket = await ticketsCollection.findOne({ _id: new ObjectId(id) });
+    if (!ticket) return fail(res, 404, "Ticket not found.");
+    if (ticket.verificationStatus !== "approved") return fail(res, 400, "Only approved tickets can be advertised.");
+
+    const vendor = await usersCollection.findOne({ email: ticket.vendorEmail });
+    if (vendor?.isFraud === true) return fail(res, 403, "Tickets from fraudulent vendors cannot be advertised.");
+
+    if (isAdvertised && ticket.isAdvertised !== true) {
+      const frauds = await fraudEmails();
+      const count = await ticketsCollection.countDocuments({
+        verificationStatus: "approved",
+        isAdvertised: true,
+        vendorEmail: { $nin: frauds },
+      });
+      if (count >= 6) return fail(res, 400, "You can advertise a maximum of 6 tickets at a time.");
+    }
+
+    await ticketsCollection.updateOne({ _id: ticket._id }, { $set: { isAdvertised, updatedAt: new Date() } });
+    res.json({
+      success: true,
+      message: isAdvertised ? "Ticket advertised successfully." : "Ticket unadvertised successfully.",
     });
+  } catch (error) {
+    console.error("Advertise ticket error:", error);
+    fail(res, 500, "Failed to update advertisement status.");
+  }
+});
 
+// Admin: all tickets
+app.get("/api/tickets", verifyJWT, verifyAdmin, async (req, res) => {
+  try {
+    const tickets = await ticketsCollection.find({}).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, tickets });
+  } catch (error) {
+    console.error("Fetch tickets error:", error);
+    fail(res, 500, "Failed to fetch tickets.");
+  }
+});
 
-    app.get("/api/tickets", async (req, res) => {
-      try {
-        const tickets = await ticketsCollection
-          .find({})
-          .sort({
-            createdAt: -1,
-          })
-          .toArray();
+// Ticket details (protected)
+app.get("/api/tickets/:id", verifyJWT, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid ticket ID.");
+    const ticket = await ticketsCollection.findOne({ _id: new ObjectId(id) });
+    if (!ticket) return fail(res, 404, "Ticket not found.");
 
-        res.json({
-          success: true,
-          tickets,
-        });
-      } catch (error) {
-        console.error("Fetch tickets error:", error);
-
-        res.status(500).json({
-          success: false,
-          message: "Failed to fetch tickets.",
-        });
+    const isOwner = ticket.vendorEmail === req.user.email;
+    const isAdmin = req.user.role === "admin";
+    if (!isOwner && !isAdmin) {
+      const vendor = await usersCollection.findOne({ email: ticket.vendorEmail });
+      if (ticket.verificationStatus !== "approved" || vendor?.isFraud === true) {
+        return fail(res, 404, "Ticket not found.");
       }
-    });
+    }
+    res.json({ success: true, ticket });
+  } catch (error) {
+    console.error("Fetch ticket error:", error);
+    fail(res, 500, "Failed to fetch ticket.");
+  }
+});
 
- 
-    app.get(
-      "/api/tickets/approved",
-      async (req, res) => {
-        try {
-          const tickets = await ticketsCollection
-            .aggregate([
-              {
-                $match: {
-                  verificationStatus: "approved",
-                },
-              },
+app.patch("/api/tickets/:id", verifyJWT, verifyVendor, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid ticket ID.");
+    if (req.user.isFraud === true) return fail(res, 403, "Fraud vendors cannot edit tickets.");
 
-              {
-                $lookup: {
-                  from: "user",
-                  localField: "vendorEmail",
-                  foreignField: "email",
-                  as: "vendor",
-                },
-              },
+    const ticket = await ticketsCollection.findOne({ _id: new ObjectId(id) });
+    if (!ticket) return fail(res, 404, "Ticket not found.");
+    if (ticket.vendorEmail !== req.user.email) return fail(res, 403, "You are not allowed to edit this ticket.");
+    if (ticket.verificationStatus === "rejected") return fail(res, 403, "Rejected tickets cannot be edited.");
 
-              {
-                $match: {
-                  $or: [
-                    {
-                      vendor: {
-                        $size: 0,
-                      },
-                    },
-                    {
-                      "vendor.isFraud": {
-                        $ne: true,
-                      },
-                    },
-                  ],
-                },
-              },
+    const err = validateTicketBody(req.body);
+    if (err) return fail(res, 400, err);
 
-              {
-                $sort: {
-                  createdAt: -1,
-                },
-              },
-            ])
-            .toArray();
-
-          res.json({
-            success: true,
-            tickets,
-          });
-        } catch (error) {
-          console.error(
-            "Fetch approved tickets error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to fetch approved tickets.",
-          });
-        }
-      }
-    );
-
-
-    app.get(
-      "/api/tickets/advertised",
-      async (req, res) => {
-        try {
-          const tickets =
-            await ticketsCollection
-              .aggregate([
-                {
-                  $match: {
-                    verificationStatus: "approved",
-                    isAdvertised: true,
-                  },
-                },
-
-                {
-                  $lookup: {
-                    from: "user",
-                    localField: "vendorEmail",
-                    foreignField: "email",
-                    as: "vendor",
-                  },
-                },
-
-                {
-                  $match: {
-                    $or: [
-                      {
-                        vendor: {
-                          $size: 0,
-                        },
-                      },
-                      {
-                        "vendor.isFraud": {
-                          $ne: true,
-                        },
-                      },
-                    ],
-                  },
-                },
-
-                {
-                  $sort: {
-                    createdAt: -1,
-                  },
-                },
-
-                {
-                  $limit: 6,
-                },
-              ])
-              .toArray();
-
-          res.json({
-            success: true,
-            tickets,
-          });
-        } catch (error) {
-          console.error(
-            "Fetch advertised tickets error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to fetch advertised tickets.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // ADD NEW TICKET
-    // Vendor
-    // ==========================================
-
-    app.post("/api/tickets", async (req, res) => {
-      try {
-        const {
-          title,
-          from,
-          to,
-          transportType,
-          price,
-          quantity,
-          departureDateTime,
-          perks,
-          image,
-          vendorName,
-          vendorEmail,
-        } = req.body;
-
-        // Required fields
-        if (
-          !title ||
-          !from ||
-          !to ||
-          !transportType ||
-          price === undefined ||
-          quantity === undefined ||
-          !departureDateTime ||
-          !vendorName ||
-          !vendorEmail
-        ) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Please provide all required fields.",
-          });
-        }
-
-        const cleanVendorEmail =
-          vendorEmail.trim();
-
-        // Find vendor
-        const vendor =
-          await usersCollection.findOne({
-            email: cleanVendorEmail,
-          });
-
-        console.log(
-          "Searching vendor:",
-          cleanVendorEmail
-        );
-
-        if (!vendor) {
-          console.log(
-            "Vendor not found in ticketnest_db.user:",
-            cleanVendorEmail
-          );
-
-          return res.status(404).json({
-            success: false,
-            message: "Vendor account not found.",
-          });
-        }
-
-        console.log("Vendor found:", {
-          email: vendor.email,
-          name: vendor.name,
-          role: vendor.role,
-          isFraud: vendor.isFraud,
-        });
-
-        // Only vendor can add tickets
-        if (vendor.role !== "vendor") {
-          return res.status(403).json({
-            success: false,
-            message:
-              "Only vendors can add tickets.",
-          });
-        }
-
-        // Fraud vendor cannot add
-        if (vendor.isFraud === true) {
-          return res.status(403).json({
-            success: false,
-            message:
-              "Fraud vendors cannot add new tickets.",
-          });
-        }
-
-        // Validate price
-        if (Number(price) <= 0) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Price must be greater than 0.",
-          });
-        }
-
-        // Validate quantity
-        if (Number(quantity) <= 0) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Quantity must be greater than 0.",
-          });
-        }
-
-        // Validate departure date
-        const departureDate =
-          new Date(departureDateTime);
-
-        if (
-          Number.isNaN(
-            departureDate.getTime()
-          )
-        ) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Invalid departure date.",
-          });
-        }
-
-        // Departure must be future
-        if (
-          departureDate.getTime() <=
-          Date.now()
-        ) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Departure date must be in the future.",
-          });
-        }
-
-        const newTicket = {
+    const { title, from, to, transportType, price, quantity, departureDateTime, perks, image } = req.body;
+    await ticketsCollection.updateOne(
+      { _id: ticket._id },
+      {
+        $set: {
           title: title.trim(),
           from: from.trim(),
           to: to.trim(),
-
-          transportType:
-            transportType.trim(),
-
+          transportType: transportType.trim(),
           price: Number(price),
           quantity: Number(quantity),
-
-          departureDateTime:
-            departureDate,
-
-          perks: Array.isArray(perks)
-            ? perks
-            : [],
-
-          image: image || "",
-
-          vendorName:
-            vendor.name ||
-            vendorName.trim(),
-
-          vendorEmail:
-            vendor.email ||
-            cleanVendorEmail,
-
-          verificationStatus:
-            "pending",
-
-          isAdvertised: false,
-
-          createdAt: new Date(),
+          departureDateTime: new Date(departureDateTime),
+          perks: Array.isArray(perks) ? perks : [],
+          image: image || ticket.image || "",
           updatedAt: new Date(),
-        };
-
-        const result =
-          await ticketsCollection.insertOne(
-            newTicket
-          );
-
-        res.status(201).json({
-          success: true,
-          message:
-            "Ticket added successfully.",
-          ticketId:
-            result.insertedId,
-        });
-      } catch (error) {
-        console.error(
-          "Add ticket error:",
-          error
-        );
-
-        res.status(500).json({
-          success: false,
-          message:
-            "Failed to add ticket.",
-        });
-      }
-    });
-
-    // ==========================================
-    // GET VENDOR TICKETS
-    // ==========================================
-
-    app.get(
-      "/api/tickets/vendor",
-      async (req, res) => {
-        try {
-          const { vendorEmail } =
-            req.query;
-
-          if (!vendorEmail) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Vendor email is required.",
-            });
-          }
-
-          const tickets =
-            await ticketsCollection
-              .find({
-                vendorEmail:
-                  vendorEmail.trim(),
-              })
-              .sort({
-                createdAt: -1,
-              })
-              .toArray();
-
-          res.json({
-            success: true,
-            tickets,
-          });
-        } catch (error) {
-          console.error(
-            "Fetch vendor tickets error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to fetch vendor tickets.",
-          });
-        }
+        },
       }
     );
-
-    // ==========================================
-    // EDIT TICKET
-    // ==========================================
-
-    app.patch(
-      "/api/tickets/:id",
-      async (req, res) => {
-        try {
-          const { id } = req.params;
-
-          const {
-            vendorEmail,
-            title,
-            from,
-            to,
-            transportType,
-            price,
-            quantity,
-            departureDateTime,
-            perks,
-            image,
-          } = req.body;
-
-          if (!ObjectId.isValid(id)) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid ticket ID.",
-            });
-          }
-
-          if (!vendorEmail) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Vendor email is required.",
-            });
-          }
-
-          const cleanVendorEmail =
-            vendorEmail.trim();
-
-          const ticket =
-            await ticketsCollection.findOne({
-              _id: new ObjectId(id),
-            });
-
-          if (!ticket) {
-            return res.status(404).json({
-              success: false,
-              message: "Ticket not found.",
-            });
-          }
-
-          if (
-            ticket.vendorEmail !==
-            cleanVendorEmail
-          ) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "You are not allowed to edit this ticket.",
-            });
-          }
-
-          if (
-            ticket.verificationStatus ===
-            "rejected"
-          ) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Rejected tickets cannot be edited.",
-            });
-          }
-
-          const vendor =
-            await usersCollection.findOne({
-              email: cleanVendorEmail,
-            });
-
-          if (!vendor) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "Vendor account not found.",
-            });
-          }
-
-          if (vendor.role !== "vendor") {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Only vendors can edit tickets.",
-            });
-          }
-
-          if (vendor.isFraud === true) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Fraud vendors cannot edit tickets.",
-            });
-          }
-
-          const departureDate =
-            new Date(departureDateTime);
-
-          if (
-            Number.isNaN(
-              departureDate.getTime()
-            )
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid departure date.",
-            });
-          }
-
-          if (
-            departureDate.getTime() <=
-            Date.now()
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Departure date must be in the future.",
-            });
-          }
-
-          if (Number(price) <= 0) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Price must be greater than 0.",
-            });
-          }
-
-          if (Number(quantity) <= 0) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Quantity must be greater than 0.",
-            });
-          }
-
-          const updatedTicket = {
-            title: title.trim(),
-            from: from.trim(),
-            to: to.trim(),
-
-            transportType:
-              transportType.trim(),
-
-            price: Number(price),
-            quantity: Number(quantity),
-
-            departureDateTime:
-              departureDate,
-
-            perks: Array.isArray(perks)
-              ? perks
-              : [],
-
-            image: image || "",
-
-            updatedAt: new Date(),
-          };
-
-          await ticketsCollection.updateOne(
-            {
-              _id: new ObjectId(id),
-            },
-            {
-              $set: updatedTicket,
-            }
-          );
-
-          res.json({
-            success: true,
-            message:
-              "Ticket updated successfully.",
-          });
-        } catch (error) {
-          console.error(
-            "Edit ticket error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to update ticket.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // APPROVE / REJECT TICKET
-    // Admin
-    // ==========================================
-
-    app.patch(
-      "/api/tickets/:id/status",
-      async (req, res) => {
-        try {
-          const { id } = req.params;
-
-          const {
-            verificationStatus,
-          } = req.body;
-
-          if (!ObjectId.isValid(id)) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid ticket ID.",
-            });
-          }
-
-          const allowedStatuses = [
-            "pending",
-            "approved",
-            "rejected",
-          ];
-
-          if (
-            !allowedStatuses.includes(
-              verificationStatus
-            )
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid verification status.",
-            });
-          }
-
-          const ticket =
-            await ticketsCollection.findOne({
-              _id: new ObjectId(id),
-            });
-
-          if (!ticket) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "Ticket not found.",
-            });
-          }
-
-          const updateData = {
-            verificationStatus,
-            updatedAt: new Date(),
-          };
-
-          if (
-            verificationStatus ===
-            "rejected"
-          ) {
-            updateData.isAdvertised =
-              false;
-          }
-
-          await ticketsCollection.updateOne(
-            {
-              _id: new ObjectId(id),
-            },
-            {
-              $set: updateData,
-            }
-          );
-
-          res.json({
-            success: true,
-            message:
-              "Ticket status updated successfully.",
-          });
-        } catch (error) {
-          console.error(
-            "Update ticket status error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to update ticket status.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // ADVERTISE / UNADVERTISE
-    // ==========================================
-
-    app.patch(
-      "/api/tickets/:id/advertise",
-      async (req, res) => {
-        try {
-          const { id } = req.params;
-
-          const {
-            isAdvertised,
-          } = req.body;
-
-          if (!ObjectId.isValid(id)) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid ticket ID.",
-            });
-          }
-
-          if (
-            typeof isAdvertised !==
-            "boolean"
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "isAdvertised must be true or false.",
-            });
-          }
-
-          const ticket =
-            await ticketsCollection.findOne({
-              _id: new ObjectId(id),
-            });
-
-          if (!ticket) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "Ticket not found.",
-            });
-          }
-
-          if (
-            ticket.verificationStatus !==
-            "approved"
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Only approved tickets can be advertised.",
-            });
-          }
-
-          const vendor =
-            await usersCollection.findOne({
-              email: ticket.vendorEmail,
-            });
-
-          if (vendor?.isFraud === true) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Tickets from fraudulent vendors cannot be advertised.",
-            });
-          }
-
-          if (isAdvertised) {
-            const advertisedCount =
-              await ticketsCollection.countDocuments(
-                {
-                  verificationStatus:
-                    "approved",
-                  isAdvertised: true,
-                }
-              );
-
-            if (
-              advertisedCount >= 6 &&
-              ticket.isAdvertised !== true
-            ) {
-              return res.status(400).json({
-                success: false,
-                message:
-                  "You can advertise a maximum of 6 tickets at a time.",
-              });
-            }
-          }
-
-          const result =
-            await ticketsCollection.updateOne(
-              {
-                _id: new ObjectId(id),
-              },
-              {
-                $set: {
-                  isAdvertised,
-                  updatedAt: new Date(),
-                },
-              }
-            );
-
-          if (
-            result.modifiedCount === 0 &&
-            ticket.isAdvertised !==
-              isAdvertised
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Failed to update advertisement status.",
-            });
-          }
-
-          res.json({
-            success: true,
-            message: isAdvertised
-              ? "Ticket advertised successfully."
-              : "Ticket unadvertised successfully.",
-          });
-        } catch (error) {
-          console.error(
-            "Advertise ticket error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to update advertisement status.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // DELETE TICKET
-    // ==========================================
-
-    app.delete(
-      "/api/tickets/:id",
-      async (req, res) => {
-        try {
-          const { id } = req.params;
-
-          const {
-            vendorEmail,
-          } = req.body;
-
-          if (!ObjectId.isValid(id)) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid ticket ID.",
-            });
-          }
-
-          if (!vendorEmail) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Vendor email is required.",
-            });
-          }
-
-          const cleanVendorEmail =
-            vendorEmail.trim();
-
-          const ticket =
-            await ticketsCollection.findOne({
-              _id: new ObjectId(id),
-            });
-
-          if (!ticket) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "Ticket not found.",
-            });
-          }
-
-          if (
-            ticket.vendorEmail !==
-            cleanVendorEmail
-          ) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "You are not allowed to delete this ticket.",
-            });
-          }
-
-          if (
-            ticket.verificationStatus ===
-            "rejected"
-          ) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Rejected tickets cannot be deleted.",
-            });
-          }
-
-          const vendor =
-            await usersCollection.findOne({
-              email: cleanVendorEmail,
-            });
-
-          if (!vendor) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "Vendor account not found.",
-            });
-          }
-
-          if (vendor.role !== "vendor") {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Only vendors can delete tickets.",
-            });
-          }
-
-          if (vendor.isFraud === true) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Fraud vendors cannot delete tickets.",
-            });
-          }
-
-          await ticketsCollection.deleteOne({
-            _id: new ObjectId(id),
-          });
-
-          res.json({
-            success: true,
-            message:
-              "Ticket deleted successfully.",
-          });
-        } catch (error) {
-          console.error(
-            "Delete ticket error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to delete ticket.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // CREATE BOOKING
-    // User
-    // ==========================================
-
-    app.post(
-      "/api/bookings",
-      async (req, res) => {
-        try {
-          const {
-            ticketId,
-            userName,
-            userEmail,
-            quantity,
-          } = req.body;
-
-          if (
-            !ticketId ||
-            !userName ||
-            !userEmail ||
-            !quantity
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "All booking fields are required.",
-            });
-          }
-
-          if (
-            !ObjectId.isValid(ticketId)
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid ticket ID.",
-            });
-          }
-
-          const bookingQuantity =
-            Number(quantity);
-
-          if (
-            !Number.isInteger(
-              bookingQuantity
-            ) ||
-            bookingQuantity <= 0
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Booking quantity must be a positive whole number.",
-            });
-          }
-
-          const ticket =
-            await ticketsCollection.findOne({
-              _id: new ObjectId(ticketId),
-            });
-
-          if (!ticket) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "Ticket not found.",
-            });
-          }
-
-          if (
-            ticket.verificationStatus !==
-            "approved"
-          ) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Only approved tickets can be booked.",
-            });
-          }
-
-          const vendor =
-            await usersCollection.findOne({
-              email: ticket.vendorEmail,
-            });
-
-          if (vendor?.isFraud === true) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Tickets from fraudulent vendors cannot be booked.",
-            });
-          }
-
-          const departureDate =
-            new Date(
-              ticket.departureDateTime
-            );
-
-          if (
-            Number.isNaN(
-              departureDate.getTime()
-            )
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid ticket departure date.",
-            });
-          }
-
-          if (
-            departureDate.getTime() <=
-            Date.now()
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "This ticket has already departed.",
-            });
-          }
-
-          if (
-            ticket.quantity <
-            bookingQuantity
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Not enough tickets available.",
-            });
-          }
-
-          const unitPrice =
-            Number(ticket.price);
-
-          const totalPrice =
-            unitPrice *
-            bookingQuantity;
-
-          const booking = {
-            ticketId:
-              new ObjectId(ticketId),
-
-            ticketTitle:
-              ticket.title,
-
-            image:
-              ticket.image || "",
-
-            from:
-              ticket.from,
-
-            to:
-              ticket.to,
-
-            transportType:
-              ticket.transportType || "",
-
-            unitPrice,
-
-            quantity:
-              bookingQuantity,
-
-            totalPrice,
-
-            departureDateTime:
-              departureDate,
-
-            vendorName:
-              ticket.vendorName,
-
-            vendorEmail:
-              ticket.vendorEmail,
-
-            userName:
-              userName.trim(),
-
-            userEmail:
-              userEmail.trim(),
-
-            status:
-              "pending",
-
-            paymentStatus:
-              "unpaid",
-
-            createdAt:
-              new Date(),
-
-            updatedAt:
-              new Date(),
-          };
-
-          const result =
-            await bookingsCollection.insertOne(
-              booking
-            );
-
-          res.status(201).json({
-            success: true,
-            message:
-              "Booking request created successfully.",
-            bookingId:
-              result.insertedId,
-          });
-        } catch (error) {
-          console.error(
-            "Create booking error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to create booking.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // GET USER BOOKINGS
-    // ==========================================
-
-    app.get(
-      "/api/bookings/user",
-      async (req, res) => {
-        try {
-          const { userEmail } =
-            req.query;
-
-          if (!userEmail) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "User email is required.",
-            });
-          }
-
-          const bookings =
-            await bookingsCollection
-              .find({
-                userEmail:
-                  userEmail.trim(),
-              })
-              .sort({
-                createdAt: -1,
-              })
-              .toArray();
-
-          res.json({
-            success: true,
-            bookings,
-          });
-        } catch (error) {
-          console.error(
-            "Fetch user bookings error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to fetch user bookings.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // GET VENDOR BOOKINGS
-    // ==========================================
-
-    app.get(
-      "/api/bookings/vendor",
-      async (req, res) => {
-        try {
-          const { vendorEmail } =
-            req.query;
-
-          if (!vendorEmail) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Vendor email is required.",
-            });
-          }
-
-          const bookings =
-            await bookingsCollection
-              .find({
-                vendorEmail:
-                  vendorEmail.trim(),
-              })
-              .sort({
-                createdAt: -1,
-              })
-              .toArray();
-
-          res.json({
-            success: true,
-            bookings,
-          });
-        } catch (error) {
-          console.error(
-            "Fetch vendor bookings error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to fetch vendor bookings.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // ACCEPT / REJECT BOOKING
-    // Vendor
-    // ==========================================
-
-    app.patch(
-      "/api/bookings/:id/status",
-      async (req, res) => {
-        try {
-          const { id } =
-            req.params;
-
-          const { status } =
-            req.body;
-
-          if (!ObjectId.isValid(id)) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid booking ID.",
-            });
-          }
-
-          if (
-            ![
-              "accepted",
-              "rejected",
-            ].includes(status)
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid booking status.",
-            });
-          }
-
-          const booking =
-            await bookingsCollection.findOne({
-              _id: new ObjectId(id),
-            });
-
-          if (!booking) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "Booking not found.",
-            });
-          }
-
-          if (
-            booking.status !==
-            "pending"
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "This booking has already been processed.",
-            });
-          }
-
-          const vendor =
-            await usersCollection.findOne({
-              email:
-                booking.vendorEmail,
-            });
-
-          if (!vendor) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "Vendor account not found.",
-            });
-          }
-
-          if (vendor.isFraud === true) {
-            return res.status(403).json({
-              success: false,
-              message:
-                "Fraud vendors cannot process bookings.",
-            });
-          }
-
-          if (status === "accepted") {
-            const ticket =
-              await ticketsCollection.findOne({
-                _id: booking.ticketId,
-              });
-
-            if (!ticket) {
-              return res.status(404).json({
-                success: false,
-                message:
-                  "Ticket not found.",
-              });
-            }
-
-            if (
-              ticket.departureDateTime &&
-              new Date(
-                ticket.departureDateTime
-              ).getTime() <=
-                Date.now()
-            ) {
-              return res.status(400).json({
-                success: false,
-                message:
-                  "This ticket has already departed.",
-              });
-            }
-
-            if (
-              ticket.quantity <
-              booking.quantity
-            ) {
-              return res.status(400).json({
-                success: false,
-                message:
-                  "Not enough tickets available.",
-              });
-            }
-
-            // Quantity is NOT reduced here.
-            // It will be reduced after payment.
-          }
-
-          await bookingsCollection.updateOne(
-            {
-              _id: new ObjectId(id),
-            },
-            {
-              $set: {
-                status,
-                updatedAt:
-                  new Date(),
-              },
-            }
-          );
-
-          res.json({
-            success: true,
-            message:
-              status === "accepted"
-                ? "Booking accepted successfully."
-                : "Booking rejected successfully.",
-          });
-        } catch (error) {
-          console.error(
-            "Update booking status error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to update booking status.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // GET ALL USERS
-    // Admin Manage Users
-    // ==========================================
-
-    app.get(
-      "/api/users",
-      async (req, res) => {
-        try {
-          const users =
-            await usersCollection
-              .find({})
-              .sort({
-                createdAt: -1,
-              })
-              .toArray();
-
-          res.json({
-            success: true,
-            users,
-          });
-        } catch (error) {
-          console.error(
-            "Fetch users error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to fetch users.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // CHANGE USER ROLE
-    // Admin
-    // ==========================================
-
-    app.patch(
-      "/api/users/:id/role",
-      async (req, res) => {
-        try {
-          const { id } =
-            req.params;
-
-          const { role } =
-            req.body;
-
-          if (!ObjectId.isValid(id)) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid user ID.",
-            });
-          }
-
-          if (
-            ![
-              "user",
-              "admin",
-              "vendor",
-            ].includes(role)
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid role.",
-            });
-          }
-
-          const user =
-            await usersCollection.findOne({
-              _id: new ObjectId(id),
-            });
-
-          if (!user) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "User not found.",
-            });
-          }
-
-          await usersCollection.updateOne(
-            {
-              _id: new ObjectId(id),
-            },
-            {
-              $set: {
-                role,
-                updatedAt:
-                  new Date(),
-              },
-            }
-          );
-
-          res.json({
-            success: true,
-            message:
-              `User role changed to ${role}.`,
-          });
-        } catch (error) {
-          console.error(
-            "Change user role error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to update user role.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // MARK VENDOR AS FRAUD
-    // Admin
-    // ==========================================
-
-    app.patch(
-      "/api/users/:id/fraud",
-      async (req, res) => {
-        try {
-          const { id } =
-            req.params;
-
-          const { isFraud } =
-            req.body;
-
-          if (!ObjectId.isValid(id)) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Invalid user ID.",
-            });
-          }
-
-          if (
-            typeof isFraud !==
-            "boolean"
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "isFraud must be true or false.",
-            });
-          }
-
-          const user =
-            await usersCollection.findOne({
-              _id: new ObjectId(id),
-            });
-
-          if (!user) {
-            return res.status(404).json({
-              success: false,
-              message:
-                "User not found.",
-            });
-          }
-
-          if (
-            user.role !==
-            "vendor"
-          ) {
-            return res.status(400).json({
-              success: false,
-              message:
-                "Only vendors can be marked as fraud.",
-            });
-          }
-
-          await usersCollection.updateOne(
-            {
-              _id: new ObjectId(id),
-            },
-            {
-              $set: {
-                isFraud,
-                updatedAt:
-                  new Date(),
-              },
-            }
-          );
-
-          if (isFraud === true) {
-            await ticketsCollection.updateMany(
-              {
-                vendorEmail:
-                  user.email,
-              },
-              {
-                $set: {
-                  isAdvertised:
-                    false,
-                  updatedAt:
-                    new Date(),
-                },
-              }
-            );
-          }
-
-          res.json({
-            success: true,
-            message: isFraud
-              ? "Vendor marked as fraud successfully."
-              : "Fraud status removed successfully.",
-          });
-        } catch (error) {
-          console.error(
-            "Fraud update error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              "Failed to update fraud status.",
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // DEBUG USERS
-    // Temporary
-    // ==========================================
-
-    app.get(
-      "/api/debug-users",
-      async (req, res) => {
-        try {
-          const collections =
-            await authDb
-              .listCollections()
-              .toArray();
-
-          const users =
-            await usersCollection
-              .find({})
-              .limit(20)
-              .toArray();
-
-          res.json({
-            database:
-              process.env.AUTH_DB_NAME,
-
-            collections:
-              collections.map(
-                (collection) =>
-                  collection.name
-              ),
-
-            userCount:
-              users.length,
-
-            users,
-          });
-        } catch (error) {
-          console.error(
-            "Debug users error:",
-            error
-          );
-
-          res.status(500).json({
-            success: false,
-            message:
-              error.message,
-          });
-        }
-      }
-    );
-
-    // ==========================================
-    // START SERVER
-    // ==========================================
-
-    app.listen(port, () => {
-      console.log(
-        `TicketNest server running on port ${port}`
-      );
+    res.json({ success: true, message: "Ticket updated successfully." });
+  } catch (error) {
+    console.error("Edit ticket error:", error);
+    fail(res, 500, "Failed to update ticket.");
+  }
+});
+
+app.delete("/api/tickets/:id", verifyJWT, verifyVendor, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid ticket ID.");
+    if (req.user.isFraud === true) return fail(res, 403, "Fraud vendors cannot delete tickets.");
+
+    const ticket = await ticketsCollection.findOne({ _id: new ObjectId(id) });
+    if (!ticket) return fail(res, 404, "Ticket not found.");
+    if (ticket.vendorEmail !== req.user.email) return fail(res, 403, "You are not allowed to delete this ticket.");
+    if (ticket.verificationStatus === "rejected") return fail(res, 403, "Rejected tickets cannot be deleted.");
+
+    await ticketsCollection.deleteOne({ _id: ticket._id });
+    res.json({ success: true, message: "Ticket deleted successfully." });
+  } catch (error) {
+    console.error("Delete ticket error:", error);
+    fail(res, 500, "Failed to delete ticket.");
+  }
+});
+
+// ---------------------------------------------------------------
+// Bookings
+// ---------------------------------------------------------------
+app.post("/api/bookings", verifyJWT, verifyUser, async (req, res) => {
+  try {
+    const { ticketId, quantity } = req.body;
+    if (!ticketId || !quantity) return fail(res, 400, "Ticket and quantity are required.");
+    if (!isObjectId(ticketId)) return fail(res, 400, "Invalid ticket ID.");
+
+    const bookingQuantity = Number(quantity);
+    if (!Number.isInteger(bookingQuantity) || bookingQuantity <= 0) {
+      return fail(res, 400, "Booking quantity must be a positive whole number.");
+    }
+
+    const ticket = await ticketsCollection.findOne({ _id: new ObjectId(ticketId) });
+    if (!ticket) return fail(res, 404, "Ticket not found.");
+    if (ticket.verificationStatus !== "approved") return fail(res, 403, "Only approved tickets can be booked.");
+
+    const vendor = await usersCollection.findOne({ email: ticket.vendorEmail });
+    if (vendor?.isFraud === true) return fail(res, 403, "Tickets from fraudulent vendors cannot be booked.");
+
+    const departureDate = new Date(ticket.departureDateTime);
+    if (Number.isNaN(departureDate.getTime()) || departureDate.getTime() <= Date.now()) {
+      return fail(res, 400, "This ticket has already departed.");
+    }
+    if (ticket.quantity <= 0) return fail(res, 400, "This ticket is sold out.");
+    if (bookingQuantity > ticket.quantity) return fail(res, 400, "Booking quantity cannot exceed available tickets.");
+
+    const unitPrice = Number(ticket.price);
+    const booking = {
+      ticketId: ticket._id,
+      ticketTitle: ticket.title,
+      image: ticket.image || "",
+      from: ticket.from,
+      to: ticket.to,
+      transportType: ticket.transportType || "",
+      unitPrice,
+      quantity: bookingQuantity,
+      totalPrice: unitPrice * bookingQuantity,
+      departureDateTime: departureDate,
+      vendorName: ticket.vendorName,
+      vendorEmail: ticket.vendorEmail,
+      userName: req.user.name,
+      userEmail: req.user.email,
+      status: "pending",
+      paymentStatus: "unpaid",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const result = await bookingsCollection.insertOne(booking);
+    res.status(201).json({ success: true, message: "Booking request created successfully.", bookingId: result.insertedId });
+  } catch (error) {
+    console.error("Create booking error:", error);
+    fail(res, 500, "Failed to create booking.");
+  }
+});
+
+app.get("/api/bookings/user", verifyJWT, async (req, res) => {
+  try {
+    const bookings = await bookingsCollection.find({ userEmail: req.user.email }).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, bookings });
+  } catch (error) {
+    console.error("Fetch user bookings error:", error);
+    fail(res, 500, "Failed to fetch user bookings.");
+  }
+});
+
+app.get("/api/bookings/vendor", verifyJWT, verifyVendor, async (req, res) => {
+  try {
+    const bookings = await bookingsCollection.find({ vendorEmail: req.user.email }).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, bookings });
+  } catch (error) {
+    console.error("Fetch vendor bookings error:", error);
+    fail(res, 500, "Failed to fetch vendor bookings.");
+  }
+});
+
+app.patch("/api/bookings/:id/status", verifyJWT, verifyVendor, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid booking ID.");
+    if (!["accepted", "rejected"].includes(status)) return fail(res, 400, "Invalid booking status.");
+    if (req.user.isFraud === true) return fail(res, 403, "Fraud vendors cannot process bookings.");
+
+    const booking = await bookingsCollection.findOne({ _id: new ObjectId(id) });
+    if (!booking) return fail(res, 404, "Booking not found.");
+    if (booking.vendorEmail !== req.user.email) return fail(res, 403, "This booking does not belong to you.");
+    if (booking.status !== "pending") return fail(res, 400, "This booking has already been processed.");
+
+    if (status === "accepted") {
+      const ticket = await ticketsCollection.findOne({ _id: booking.ticketId });
+      if (!ticket) return fail(res, 404, "Ticket not found.");
+      if (new Date(ticket.departureDateTime).getTime() <= Date.now()) return fail(res, 400, "This ticket has already departed.");
+      if (ticket.quantity < booking.quantity) return fail(res, 400, "Not enough tickets available.");
+    }
+
+    await bookingsCollection.updateOne({ _id: booking._id }, { $set: { status, updatedAt: new Date() } });
+    res.json({
+      success: true,
+      message: status === "accepted" ? "Booking accepted successfully." : "Booking rejected successfully.",
     });
   } catch (error) {
-    console.error(
-      "MongoDB connection failed:",
-      error
-    );
+    console.error("Update booking status error:", error);
+    fail(res, 500, "Failed to update booking status.");
   }
+});
+
+// Cancel booking (only while still pending)
+app.delete("/api/bookings/:id", verifyJWT, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid booking ID.");
+    const booking = await bookingsCollection.findOne({ _id: new ObjectId(id) });
+    if (!booking) return fail(res, 404, "Booking not found.");
+    if (booking.userEmail !== req.user.email) return fail(res, 403, "This booking does not belong to you.");
+    if (booking.status !== "pending") return fail(res, 400, "Only pending bookings can be cancelled.");
+    await bookingsCollection.deleteOne({ _id: booking._id });
+    res.json({ success: true, message: "Booking cancelled." });
+  } catch (error) {
+    console.error("Cancel booking error:", error);
+    fail(res, 500, "Failed to cancel booking.");
+  }
+});
+
+// ---------------------------------------------------------------
+// Payments (Stripe)
+// ---------------------------------------------------------------
+app.post("/api/payments/create-checkout-session", verifyJWT, verifyUser, async (req, res) => {
+  try {
+    if (!stripe) return fail(res, 500, "Stripe is not configured on the server.");
+    const { bookingId } = req.body;
+    if (!isObjectId(bookingId)) return fail(res, 400, "Invalid booking ID.");
+
+    const booking = await bookingsCollection.findOne({ _id: new ObjectId(bookingId) });
+    if (!booking) return fail(res, 404, "Booking not found.");
+    if (booking.userEmail !== req.user.email) return fail(res, 403, "This booking does not belong to you.");
+    if (booking.status !== "accepted") return fail(res, 400, "Booking has not been accepted by the vendor.");
+    if (new Date(booking.departureDateTime).getTime() <= Date.now()) {
+      return fail(res, 400, "Payment is not allowed because the departure time has passed.");
+    }
+
+    const ticket = await ticketsCollection.findOne({ _id: booking.ticketId });
+    if (!ticket || ticket.quantity < booking.quantity) return fail(res, 400, "Not enough tickets available.");
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+      customer_email: booking.userEmail,
+      line_items: [
+        {
+          quantity: booking.quantity,
+          price_data: {
+            currency: CURRENCY,
+            unit_amount: Math.round(Number(booking.unitPrice) * 100),
+            product_data: {
+              name: booking.ticketTitle,
+              description: `${booking.from} → ${booking.to}`,
+            },
+          },
+        },
+      ],
+      metadata: { bookingId: String(booking._id) },
+      success_url: `${CLIENT_URL}/dashboard/user/booked-tickets?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/dashboard/user/booked-tickets?payment=cancelled`,
+    });
+
+    res.json({ success: true, url: session.url });
+  } catch (error) {
+    console.error("Checkout session error:", error);
+    fail(res, 500, error.message || "Failed to create checkout session.");
+  }
+});
+
+// Called by the client after Stripe redirects back. Idempotent.
+app.post("/api/payments/confirm", verifyJWT, async (req, res) => {
+  try {
+    if (!stripe) return fail(res, 500, "Stripe is not configured on the server.");
+    const { sessionId } = req.body;
+    if (!sessionId) return fail(res, 400, "Session ID is required.");
+    await ensureIndexes();
+
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    if (session.payment_status !== "paid") return fail(res, 400, "Payment has not been completed.");
+
+    const bookingId = session.metadata?.bookingId;
+    if (!isObjectId(bookingId)) return fail(res, 400, "Invalid payment session.");
+
+    const booking = await bookingsCollection.findOne({ _id: new ObjectId(bookingId) });
+    if (!booking) return fail(res, 404, "Booking not found.");
+    if (booking.userEmail !== req.user.email) return fail(res, 403, "This payment does not belong to you.");
+
+    const existing = await paymentsCollection.findOne({ sessionId });
+    if (existing) return res.json({ success: true, message: "Payment already recorded." });
+
+    try {
+      await paymentsCollection.insertOne({
+        sessionId,
+        transactionId: session.payment_intent || sessionId,
+        bookingId: booking._id,
+        ticketId: booking.ticketId,
+        ticketTitle: booking.ticketTitle,
+        quantity: booking.quantity,
+        amount: session.amount_total / 100,
+        currency: session.currency,
+        userEmail: booking.userEmail,
+        vendorEmail: booking.vendorEmail,
+        paymentDate: new Date(),
+      });
+    } catch (e) {
+      if (e.code === 11000) return res.json({ success: true, message: "Payment already recorded." });
+      throw e;
+    }
+
+    await bookingsCollection.updateOne(
+      { _id: booking._id },
+      { $set: { status: "paid", paymentStatus: "paid", paidAt: new Date(), updatedAt: new Date() } }
+    );
+
+    // Reduce ticket quantity (never below zero)
+    const ticket = await ticketsCollection.findOne({ _id: booking.ticketId });
+    if (ticket) {
+      await ticketsCollection.updateOne(
+        { _id: ticket._id },
+        { $set: { quantity: Math.max(0, ticket.quantity - booking.quantity), updatedAt: new Date() } }
+      );
+    }
+
+    res.json({ success: true, message: "Payment successful." });
+  } catch (error) {
+    console.error("Confirm payment error:", error);
+    fail(res, 500, "Failed to confirm payment.");
+  }
+});
+
+app.get("/api/payments/user", verifyJWT, async (req, res) => {
+  try {
+    const payments = await paymentsCollection.find({ userEmail: req.user.email }).sort({ paymentDate: -1 }).toArray();
+    res.json({ success: true, payments });
+  } catch (error) {
+    console.error("Fetch payments error:", error);
+    fail(res, 500, "Failed to fetch transactions.");
+  }
+});
+
+// ---------------------------------------------------------------
+// Users (admin)
+// ---------------------------------------------------------------
+app.get("/api/users", verifyJWT, verifyAdmin, async (req, res) => {
+  try {
+    const users = await usersCollection
+      .find({})
+      .project({ name: 1, email: 1, role: 1, isFraud: 1, image: 1, createdAt: 1 })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json({ success: true, users });
+  } catch (error) {
+    console.error("Fetch users error:", error);
+    fail(res, 500, "Failed to fetch users.");
+  }
+});
+
+app.patch("/api/users/:id/role", verifyJWT, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { role } = req.body;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid user ID.");
+    if (!["user", "admin", "vendor"].includes(role)) return fail(res, 400, "Invalid role.");
+    const user = await usersCollection.findOne({ _id: new ObjectId(id) });
+    if (!user) return fail(res, 404, "User not found.");
+    await usersCollection.updateOne({ _id: user._id }, { $set: { role, updatedAt: new Date() } });
+    res.json({ success: true, message: `User role changed to ${role}.` });
+  } catch (error) {
+    console.error("Change user role error:", error);
+    fail(res, 500, "Failed to update user role.");
+  }
+});
+
+app.patch("/api/users/:id/fraud", verifyJWT, verifyAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { isFraud } = req.body;
+    if (!isObjectId(id)) return fail(res, 400, "Invalid user ID.");
+    if (typeof isFraud !== "boolean") return fail(res, 400, "isFraud must be true or false.");
+    const user = await usersCollection.findOne({ _id: new ObjectId(id) });
+    if (!user) return fail(res, 404, "User not found.");
+    if (user.role !== "vendor") return fail(res, 400, "Only vendors can be marked as fraud.");
+
+    await usersCollection.updateOne({ _id: user._id }, { $set: { isFraud, updatedAt: new Date() } });
+    if (isFraud) {
+      await ticketsCollection.updateMany(
+        { vendorEmail: user.email },
+        { $set: { isAdvertised: false, updatedAt: new Date() } }
+      );
+    }
+    res.json({
+      success: true,
+      message: isFraud ? "Vendor marked as fraud successfully." : "Fraud status removed successfully.",
+    });
+  } catch (error) {
+    console.error("Fraud update error:", error);
+    fail(res, 500, "Failed to update fraud status.");
+  }
+});
+
+// ---------------------------------------------------------------
+// 404 + start
+// ---------------------------------------------------------------
+app.use((req, res) => fail(res, 404, "Route not found."));
+
+if (!process.env.VERCEL) {
+  app.listen(port, () => console.log(`TicketNest server running on port ${port}`));
 }
 
-run();
+export default app;
